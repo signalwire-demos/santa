@@ -46,6 +46,9 @@ class SantaAIAgent(AgentBase):
         )
 
         # RapidAPI configuration
+        # last_search_used_mock: a failed lookup falls back to canned gifts that
+        # look exactly like real ones, so the fallback has to say so.
+        self.last_search_used_mock = False
         self.rapidapi_key = os.getenv('RAPIDAPI_KEY')
         self.rapidapi_host = os.getenv('RAPIDAPI_HOST', 'real-time-amazon-data.p.rapidapi.com')
 
@@ -195,6 +198,14 @@ class SantaAIAgent(AgentBase):
         @self.tool(
             name="search_gifts",
             description="Search for gift ideas based on what the child wants",
+            # The catalog lookup runs for a few seconds and occasionally much
+            # longer, which lands as dead air mid-call. Santa talks through it.
+            fillers={"en-US": [
+                "Ho ho ho, let me check my big book of toys...",
+                "One moment while I look through the workshop shelves...",
+                "Let me see what the elves have been building this year...",
+                "Checking my list, and checking it twice...",
+            ]},
             parameters={
                 "type": "object",
                 "properties": {
@@ -308,7 +319,9 @@ class SantaAIAgent(AgentBase):
             result.swml_user_event({
                 'type': 'gifts_found',  # Changed from 'event_type' to match holyguacamole
                 'gifts': gift_data,
-                'query': query
+                'query': query,
+                # 'mock' means the live lookup failed and these are canned gifts.
+                'source': 'mock' if self.last_search_used_mock else 'live'
             })
 
             print("DEBUG SWAIG: COMPLETE DATA BEING RETURNED TO LLM:")
@@ -501,8 +514,11 @@ class SantaAIAgent(AgentBase):
     def _search_amazon_products(self, query: str) -> List[Dict]:
         """Search Amazon products using RapidAPI"""
 
+        self.last_search_used_mock = False
+
         if not self.rapidapi_key:
-            print("Warning: RapidAPI key not configured")
+            print("GIFT SEARCH FALLBACK: RapidAPI key not configured - serving mock gifts")
+            self.last_search_used_mock = True
             return self._get_mock_products(query)
 
         url = 'https://real-time-amazon-data.p.rapidapi.com/search'
@@ -524,12 +540,24 @@ class SantaAIAgent(AgentBase):
             'deals_and_discounts': 'NONE'
         }
 
+        def _request_with_retry():
+            """One retry: this endpoint's slow tail is more common than an outright
+            failure, and a second try still beats falling back to canned gifts."""
+            last_error = None
+            for attempt in (1, 2):
+                try:
+                    return requests.get(url, headers=headers, params=params, timeout=20)
+                except requests.exceptions.RequestException as e:
+                    last_error = e
+                    print(f"DEBUG: RapidAPI attempt {attempt} failed: {e}")
+            raise last_error
+
         try:
             print(f"DEBUG: RapidAPI Search Query: '{query}'")
             print(f"DEBUG: Request URL: {url}")
             print(f"DEBUG: Request params: {params}")
 
-            response = requests.get(url, headers=headers, params=params, timeout=10)
+            response = _request_with_retry()
 
             print(f"DEBUG: RapidAPI Response Status: {response.status_code}")
 
@@ -549,7 +577,10 @@ class SantaAIAgent(AgentBase):
                 if product_list:
                     print(f"DEBUG: First product keys: {product_list[0].keys()}")
 
-                for item in product_list[:10]:  # Check more items to find suitable ones
+                # Scan everything the API already returned. Stopping at 10 starved
+                # pricier categories: a search can hold 48 results and still yield
+                # fewer than 3 inside the price window.
+                for item in product_list:
                     # Extract product details
                     title = item.get('product_title', '')
                     price_str = item.get('product_price', '')
@@ -562,18 +593,17 @@ class SantaAIAgent(AgentBase):
                     if not title or not image:
                         continue
 
-                    # Try to extract numeric price for filtering
+                    # A price we cannot read is a price we cannot honour. Listings
+                    # with no price are usually the expensive multi-variant ones,
+                    # so letting them through put a $500 console under a $100 cap.
                     try:
-                        if price_str and '$' in price_str:
-                            # Extract price (e.g., "$29.99" -> 29.99)
-                            price_num = float(price_str.replace('$', '').replace(',', '').split()[0])
+                        price_num = float(price_str.replace('$', '').replace(',', '').split()[0]) \
+                            if price_str and '$' in price_str else None
+                    except (ValueError, IndexError, AttributeError):
+                        price_num = None
 
-                            # Skip if outside price range
-                            if price_num < self.min_price or price_num > self.max_price:
-                                continue
-                    except:
-                        # Include items even if we can't parse the price
-                        pass
+                    if price_num is None or price_num < self.min_price or price_num > self.max_price:
+                        continue
 
                     product_data = {
                         'title': title,
@@ -595,6 +625,11 @@ class SantaAIAgent(AgentBase):
                         break
 
                 print(f"DEBUG: Returning {len(products)} products after filtering")
+                if not products:
+                    # The API answered fine; nothing matched the price window.
+                    # Logged apart from a failure so the two stop looking alike.
+                    print(f"GIFT SEARCH EMPTY: {len(product_list)} results, none between "
+                          f"{self.min_price} and {self.max_price} for '{query}'")
 
                 # Debug log the final products
                 for i, prod in enumerate(products, 1):
@@ -610,6 +645,8 @@ class SantaAIAgent(AgentBase):
             print(f"Error parsing Amazon response: {e}")
 
         # Return mock data if API fails
+        print(f"GIFT SEARCH FALLBACK: live lookup failed for '{query}' - serving mock gifts")
+        self.last_search_used_mock = True
         return self._get_mock_products(query)
 
     def _get_mock_products(self, query: str) -> List[Dict]:
