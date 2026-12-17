@@ -37,8 +37,10 @@ scale:
 # Custom Domains
 # ─────────────────────────────────────────────────────────────────────────────
 # Additional domains for this app (requires DNS configuration)
-custom_domains:
-  - santa.signalwire.me
+# santa.signalwire.me is not bound on the host, so the Let's Encrypt HTTP-01
+# challenge for it 404s and fails the whole deploy. Primary domain only until
+# that binding is fixed.
+custom_domains: []
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Environment-Specific Overrides
